@@ -1,0 +1,1086 @@
+---
+title: "Biomass analysis"
+output: pdf_document
+date: "2025-11-19"
+---
+
+```{r, message=FALSE}
+
+rm(list=ls())
+library(data.table)   # fread
+library(ggplot2)
+library(DT)          # datatable output
+library(scales)
+library(lme4)
+library(MuMIn)
+library(plotly)
+
+
+N_BOOT_REP = 500
+
+# learning_curve_csv = "01_runs/regression_resnet101/2025-11-20_10-59-32/epoch_results.csv"
+# total_lines <- R.utils::countLines(learning_curve_csv)
+# learning_curve <- fread(learning_curve_csv, nrows = total_lines - 2)
+
+md_csv = "predictions.csv"
+metadata <- fread(md_csv)
+
+metadata = metadata[IS_VALID == TRUE]
+metadata[, DRYMASS_MG_PRED := (BF_PRED*ROI_SIZE_MM)^3 ]
+metadata[, cbrDRYMASS_MG := DRYMASS_MG^ (1/3)]
+metadata[, cbrDRYMASS_MG_PRED := DRYMASS_MG_PRED^ (1/3)]
+metadata[, sqrtAREA_MM := AREA_MM2^(1/2)]
+```
+
+## Data overview
+
+``` {r, message=FALSE}
+ggplot(metadata, aes(cbrDRYMASS_MG, sqrtAREA_MM, shape=DATASET, colour=DATASET)) + 
+    geom_point(alpha=.3)  + 
+    geom_smooth(method = "lm") 
+    
+
+ggplot(metadata, aes(cbrDRYMASS_MG, sqrtAREA_MM, shape=DATASET, colour=DATASET)) + 
+    geom_point(alpha=.6)  + 
+    geom_smooth(method = "lm") +
+    facet_grid( . ~ SPLIT)
+metadata[, .N, by=c("DATASET", "SPLIT")]
+```
+## Area-based biomass prediction
+```{r, message=FALSE}
+area_model <- lm(cbrDRYMASS_MG ~ sqrtAREA_MM, metadata[SPLIT == "train"])
+# area_model <- lmer(cbrDRYMASS_MG ~ sqrtAREA_MM + (1 | INSECT_ID),
+#                    data = metadata[SPLIT == "train"])
+summary(area_model)
+metadata[, cbrDRYMASS_MG_PRED_AREA_LM := predict(area_model, metadata, allow.new.levels = TRUE)]
+lims <- range(c(metadata$cbrDRYMASS_MG, metadata$cbrDRYMASS_MG_PRED_AREA_LM))
+ggplot(metadata[SPLIT == "test"],
+       aes(cbrDRYMASS_MG, 
+           cbrDRYMASS_MG_PRED_AREA_LM, 
+           shape=DATASET, colour=DATASET)) +
+  geom_point(alpha=.6) + geom_smooth(method = "lm") +
+  coord_fixed(xlim = lims, ylim = lims)
+
+
+summary_dt = rbindlist(
+    lapply(1:N_BOOT_REP,
+        function(x) {
+          subset = metadata[SPLIT == "test"] [ ,.SD[sample(1:.N, 1),], by="INSECT_ID"]
+          subset = subset[sample(1:.N,.N, replace=T)]
+          out = subset[, .(cbrDRYMASS_MG,cbrDRYMASS_MG_PRED_AREA_LM, DATASET)]
+          out[, REP := x]
+          }
+        )
+)
+
+performance_rep = summary_dt[, 
+             .(
+               MAE = mean(abs(cbrDRYMASS_MG-cbrDRYMASS_MG_PRED_AREA_LM)),
+               R2 = summary(lm(cbrDRYMASS_MG_PRED_AREA_LM ~ cbrDRYMASS_MG))$r.squared
+               )
+           ,
+           by=c("REP", "DATASET")]
+
+performance_rep[,.(MAE = mean(MAE),
+                   MAE_conf_l = quantile(MAE, c(0.025)),
+                   MAE_conf_h = quantile(MAE, c(0.975)),
+                   R2 = mean(R2),
+                   R2_conf_l = quantile(R2, c(0.025)),
+                   R2_conf_h = quantile(R2, c(0.975))
+                   ), by=DATASET]
+
+
+
+```
+## CNN-based biomass prediction
+```{r, message=FALSE}
+# 
+# ggplot(learning_curve, aes(epoch, train_loss)) + 
+#   geom_line(colour="blue") +
+#   geom_line(aes(y=val_loss), colour="red")  + 
+#   scale_y_continuous(name="loss (train: blue, val: red)")
+  
+lims <- range(c(metadata$cbrDRYMASS_MG, metadata$cbrDRYMASS_MG_PRED))
+ggplot(metadata[SPLIT == "test"], 
+       aes(cbrDRYMASS_MG, 
+           cbrDRYMASS_MG_PRED, 
+           shape=DATASET, 
+           colour=DATASET)) +
+  geom_point(alpha=.6) + 
+  geom_smooth(aes(cbrDRYMASS_MG, cbrDRYMASS_MG_PRED), colour="black", fill="black",  inherit.aes = FALSE, method = "lm") + 
+  coord_fixed(xlim = lims, ylim = lims)
+
+
+summary_dt = rbindlist(
+    lapply(1:N_BOOT_REP,
+        function(x) {
+          subset = metadata[SPLIT == "test"] [ ,.SD[sample(1:.N, 1),], by="INSECT_ID"]
+          subset = subset[sample(1:.N,.N, replace=T)]
+          out = subset[, .(cbrDRYMASS_MG,cbrDRYMASS_MG_PRED, DATASET)]
+          out[, REP := x]
+          }
+        )
+)
+
+performance_rep = summary_dt[, 
+             .(
+               MAE = mean(abs(cbrDRYMASS_MG-cbrDRYMASS_MG_PRED)),
+               R2 = summary(lm(cbrDRYMASS_MG_PRED ~ cbrDRYMASS_MG))$r.squared
+               )
+           ,
+           by=c("REP", "DATASET")]
+
+performance_rep[,.(MAE = mean(MAE),
+                   MAE_conf_l = quantile(MAE, c(0.025)),
+                   MAE_conf_h = quantile(MAE, c(0.975)),
+                   R2 = mean(R2),
+                   R2_conf_l = quantile(R2, c(0.025)),
+                   R2_conf_h = quantile(R2, c(0.975))
+                   ), by=DATASET]
+
+# summary(mod)
+```
+
+```{r}
+ggplot(metadata[SPLIT == "test" & NOTES=="droso"], 
+       aes(cbrDRYMASS_MG, 
+           cbrDRYMASS_MG_PRED)) +
+  geom_point(alpha=.6) + 
+  geom_smooth(aes(cbrDRYMASS_MG, cbrDRYMASS_MG_PRED), colour="black", fill="black",  inherit.aes = FALSE, method = "lm") +
+  coord_fixed()
+
+ggplot(metadata[SPLIT == "test" & NOTES=="droso"], 
+       aes(cbrDRYMASS_MG, 
+           cbrDRYMASS_MG_PRED_AREA_LM)) +
+  geom_point(alpha=.6) + 
+  geom_smooth(aes(cbrDRYMASS_MG, cbrDRYMASS_MG_PRED_AREA_LM), colour="black", fill="black",  inherit.aes = FALSE, method = "lm") +
+  coord_fixed()
+```
+
+```{r}
+
+# Original valid test set and original saved BF-CNN predictions
+test_plot <- copy(metadata[SPLIT == "test" & IS_VALID == TRUE])
+
+# Fit the area model on the training split, then predict the test set.
+area_model_plot <- lm(
+  cbrDRYMASS_MG ~ sqrtAREA_MM,
+  data = metadata[SPLIT == "train" & IS_VALID == TRUE]
+)
+
+area_pred_cbrt <- predict(area_model_plot, newdata = test_plot)
+test_plot[, Area_linear_mass_mg := area_pred_cbrt^3]
+
+# Read per-image D-CNN predictions from the saved-model test run.
+dcnn_file <- fread(
+  "01_runs/log_biomass_01/test_predictions_log_biomass_20261201_233048.csv"
+)
+
+dcnn_test <- dcnn_file[
+  SPLIT == "test",
+  .(IMAGE_FILENAME, D_CNN_mass_mg = PRED_DRYMASS_MG)
+]
+
+# Normalize path separators before matching files.
+test_plot[, IMAGE_FILENAME := gsub("\\\\", "/", IMAGE_FILENAME)]
+dcnn_test[, IMAGE_FILENAME := gsub("\\\\", "/", IMAGE_FILENAME)]
+
+stopifnot(
+  nrow(dcnn_test) == nrow(test_plot),
+  !anyDuplicated(dcnn_test$IMAGE_FILENAME),
+  setequal(test_plot$IMAGE_FILENAME, dcnn_test$IMAGE_FILENAME)
+)
+
+test_plot <- merge(
+  test_plot,
+  dcnn_test,
+  by = "IMAGE_FILENAME",
+  all = FALSE,
+  sort = FALSE
+)
+
+# DRYMASS_MG_PRED is the original BF-CNN prediction from predictions.csv.
+test_plot[, BF_CNN_mass_mg := DRYMASS_MG_PRED]
+
+plot_dt <- melt(
+  test_plot,
+  id.vars = c("IMAGE_FILENAME", "INSECT_ID", "DATASET", "DRYMASS_MG"),
+  measure.vars = c(
+    "Area_linear_mass_mg",
+    "BF_CNN_mass_mg",
+    "D_CNN_mass_mg"
+  ),
+  variable.name = "MODEL",
+  value.name = "PREDICTED_MG"
+)
+
+plot_dt[, MODEL := factor(
+  MODEL,
+  levels = c("Area_linear_mass_mg", "BF_CNN_mass_mg", "D_CNN_mass_mg"),
+  labels = c("Area linear model", "BF-CNN", "Direct log-biomass CNN")
+)]
+
+stopifnot(
+  all(plot_dt$DRYMASS_MG > 0),
+  all(plot_dt$PREDICTED_MG > 0)
+)
+
+# Predictive R-squared on the biomass (mg) scale.
+r2_labels <- plot_dt[, .(
+  R2_mass = 1 - sum((PREDICTED_MG - DRYMASS_MG)^2) /
+    sum((DRYMASS_MG - mean(DRYMASS_MG))^2)
+), by = MODEL]
+
+plot_limits <- range(c(plot_dt$DRYMASS_MG, plot_dt$PREDICTED_MG))
+
+r2_labels[, `:=`(
+  x = plot_limits[1] * 1.15,
+  y = plot_limits[2] / 1.2,
+  label = sprintf("Predictive R² (mg) = %.3f", R2_mass)
+)]
+
+plot_three_models <- ggplot(
+  plot_dt,
+  aes(x = DRYMASS_MG, y = PREDICTED_MG, colour = DATASET, shape = DATASET)
+) +
+  geom_point(alpha = 0.55, size = 1.5) +
+  geom_abline(intercept = 0, slope = 1, colour = "black", linetype = "dashed") +
+  geom_label(
+    data = r2_labels,
+    aes(x = x, y = y, label = label),
+    inherit.aes = FALSE,
+    hjust = 0,
+    vjust = 1,
+    size = 3.5,
+    fill = "white"
+  ) +
+  facet_wrap(~ MODEL, nrow = 1) +
+  scale_x_log10(limits = plot_limits) +
+  scale_y_log10(limits = plot_limits) +
+  scale_colour_manual(values = c(
+    "biodiscover-S" = "#D6604D",
+    "EntoScan" = "#4393C3"
+  )) +
+  labs(
+    title = "Biomass predictions on the original test set",
+    x = "Measured dry mass (mg)",
+    y = "Predicted dry mass (mg)",
+    colour = "Dataset",
+    shape = "Dataset",
+    caption = "Each point is a test image. Dashed line indicates equal measured and predicted mass."
+  ) +
+  coord_equal() +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(plot_three_models)
+
+ggsave(
+  "plot-three-models-whole-test-logscale.svg",
+  plot_three_models,
+  width = 13,
+  height = 5.5
+)
+```
+
+```{r, message=FALSE}
+test_plot <- copy(metadata[SPLIT == "test" & IS_VALID == TRUE])
+
+# Area model fitted on training images; predictions remain on cube-root scale.
+area_model_plot <- lm(
+  cbrDRYMASS_MG ~ sqrtAREA_MM,
+  data = metadata[SPLIT == "train" & IS_VALID == TRUE]
+)
+
+test_plot[, Area_linear := predict(area_model_plot, newdata = test_plot)]
+
+# Read the saved-model D-CNN predictions (not the resolution-experiment file).
+dcnn_file <- fread(
+  "01_runs/log_biomass_01/test_predictions_log_biomass_20261201_233048.csv"
+)
+
+dcnn_test <- dcnn_file[
+  SPLIT == "test",
+  .(IMAGE_FILENAME, D_CNN_mass_mg = PRED_DRYMASS_MG)
+]
+
+test_plot[, IMAGE_FILENAME := gsub("\\\\", "/", IMAGE_FILENAME)]
+dcnn_test[, IMAGE_FILENAME := gsub("\\\\", "/", IMAGE_FILENAME)]
+
+stopifnot(
+  nrow(dcnn_test) == nrow(test_plot),
+  !anyDuplicated(dcnn_test$IMAGE_FILENAME),
+  setequal(test_plot$IMAGE_FILENAME, dcnn_test$IMAGE_FILENAME)
+)
+
+test_plot <- merge(
+  test_plot, dcnn_test,
+  by = "IMAGE_FILENAME",
+  all = FALSE,
+  sort = FALSE
+)
+
+# Convert the two CNN mass predictions to cube-root biomass.
+test_plot[, BF_CNN := cbrDRYMASS_MG_PRED]
+test_plot[, Direct_log_biomass_CNN := D_CNN_mass_mg^(1 / 3)]
+
+plot_dt <- melt(
+  test_plot,
+  id.vars = c("IMAGE_FILENAME", "INSECT_ID", "DATASET", "cbrDRYMASS_MG"),
+  measure.vars = c("Area_linear", "BF_CNN", "Direct_log_biomass_CNN"),
+  variable.name = "MODEL",
+  value.name = "PREDICTED_CUBEROOT"
+)
+
+plot_dt[, MODEL := factor(
+  MODEL,
+  levels = c("Area_linear", "BF_CNN", "Direct_log_biomass_CNN"),
+  labels = c("Area-based Linear Regression Model",
+             "BF-based CNN Model",
+             "Direct log-biomass CNN Model")
+)]
+
+# Match the earlier figure's R²: regression R² on cube-root biomass.
+r2_labels <- plot_dt[, .(
+  R2 = summary(lm(PREDICTED_CUBEROOT ~ cbrDRYMASS_MG))$r.squared
+), by = MODEL]
+
+lims <- range(c(plot_dt$cbrDRYMASS_MG, plot_dt$PREDICTED_CUBEROOT), na.rm = TRUE)
+
+r2_labels[, `:=`(
+  x = lims[1] + 0.04 * diff(lims),
+  y = lims[2] - 0.04 * diff(lims),
+  label = sprintf("R² = %.3f", R2)
+)]
+
+figure_three_models <- ggplot(
+  plot_dt,
+  aes(x = cbrDRYMASS_MG, y = PREDICTED_CUBEROOT,
+      colour = DATASET, shape = DATASET)
+) +
+  geom_point(alpha = 0.55, size = 1.5) +
+  geom_smooth(
+    aes(x = cbrDRYMASS_MG, y = PREDICTED_CUBEROOT),
+    method = "lm",
+    colour = "black",
+    se = FALSE,
+    inherit.aes = FALSE
+  ) +
+  geom_text(
+    data = r2_labels,
+    aes(x = x, y = y, label = label),
+    inherit.aes = FALSE,
+    hjust = 0,
+    vjust = 1,
+    size = 5
+  ) +
+  facet_wrap(~ MODEL, nrow = 1) +
+  scale_colour_manual(values = c(
+    "biodiscover-S" = "#F8766D",
+    "EntoScan" = "#4393C3"
+  )) +
+  scale_shape_manual(values = c(
+    "biodiscover-S" = 16,
+    "EntoScan" = 17
+  )) +
+  coord_fixed(xlim = lims, ylim = lims) +
+  labs(
+    x = expression("Ground-truth Drymass [" * mg^{1/3} * "]"),
+    y = expression("Predicted Drymass [" * mg^{1/3} * "]"),
+    colour = "DATASET",
+    shape = "DATASET"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(figure_three_models)
+
+ggsave(
+  "plot-three-models-cuberoot-scale.svg",
+  figure_three_models,
+  width = 15,
+  height = 6
+)
+```
+
+```{r, message=FALSE}
+library(data.table)
+library(ggplot2)
+
+set.seed(42)
+N_BOOT_REP <- 500
+
+# Pearson correlation on the cube-root biomass values shown in the plot.
+pearson_r <- function(data) {
+  cor(
+    data$cbrDRYMASS_MG,
+    data$PREDICTED_CUBEROOT,
+    method = "pearson",
+    use = "complete.obs"
+  )
+}
+
+# Point estimate for each model.
+pearson_points <- plot_dt[
+  ,
+  .(estimate = pearson_r(.SD)),
+  by = MODEL
+]
+
+# Bootstrap specimens, retaining all images from each sampled specimen.
+specimen_rows <- split(
+  seq_len(nrow(plot_dt)),
+  list(plot_dt$DATASET, plot_dt$INSECT_ID),
+  drop = TRUE
+)
+
+bootstrap_r <- rbindlist(lapply(seq_len(N_BOOT_REP), function(rep_id) {
+  selected <- sample.int(
+    length(specimen_rows),
+    length(specimen_rows),
+    replace = TRUE
+  )
+
+  sampled <- plot_dt[
+    unlist(specimen_rows[selected], use.names = FALSE)
+  ]
+
+  sampled[
+    ,
+    .(VALUE = pearson_r(.SD)),
+    by = MODEL
+  ][, REP := rep_id]
+}))
+
+pearson_ci <- bootstrap_r[
+  ,
+  .(
+    lower_95 = as.numeric(quantile(VALUE, 0.025, na.rm = TRUE)),
+    upper_95 = as.numeric(quantile(VALUE, 0.975, na.rm = TRUE))
+  ),
+  by = MODEL
+]
+
+pearson_labels <- merge(
+  pearson_points,
+  pearson_ci,
+  by = "MODEL"
+)
+
+pearson_labels[
+  ,
+  label := sprintf(
+    "Pearson r = %.3f\n95%% CI [%.3f, %.3f]",
+    estimate, lower_95, upper_95
+  )
+]
+
+# Plot measured vs predicted cube-root biomass.
+pearson_plot <- ggplot(
+  plot_dt,
+  aes(
+    x = cbrDRYMASS_MG,
+    y = PREDICTED_CUBEROOT,
+    colour = DATASET,
+    shape = DATASET
+  )
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+  geom_point(alpha = 0.6) +
+  geom_text(
+    data = pearson_labels,
+    aes(x = -Inf, y = Inf, label = label),
+    inherit.aes = FALSE,
+    hjust = -0.05,
+    vjust = 1.15,
+    size = 3.5
+  ) +
+  facet_wrap(~ MODEL, nrow = 1) +
+  coord_equal() +
+  labs(
+    title = "Measured vs predicted cube-root biomass",
+    x = expression("Measured dry biomass (mg"^{1/3}*")"),
+    y = expression("Predicted dry biomass (mg"^{1/3}*")"),
+    colour = "Dataset",
+    shape = "Dataset",
+    caption = "Pearson r with 95% specimen-cluster bootstrap confidence intervals (500 repetitions)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(pearson_plot)
+```
+```{r, message=FALSE}
+library(data.table)
+library(ggplot2)
+
+set.seed(42)
+N_BOOT_REP <- 500
+
+resolution_dt <- data.table::copy(resolution_predictions)
+
+model_col <- "MODEL"
+resolution_col <- "retained_percent"
+observed_col <- "DRYMASS_MG"
+predicted_col <- "predicted_mass_mg"
+dataset_col <- "DATASET"
+specimen_col <- "INSECT_ID"
+
+# Keep finite, positive values and rows with specimen and dataset IDs.
+resolution_dt <- resolution_dt[
+  is.finite(get(observed_col)) &
+    is.finite(get(predicted_col)) &
+    get(observed_col) > 0 &
+    get(predicted_col) > 0 &
+    !is.na(get(dataset_col)) &
+    !is.na(get(specimen_col))
+]
+
+# Match the previous figure: calculate Pearson correlation on cube-root biomass.
+pearson_r <- function(d) {
+  cor(
+    d[[observed_col]]^(1 / 3),
+    d[[predicted_col]]^(1 / 3),
+    method = "pearson"
+  )
+}
+
+# Point estimate for each model and resolution.
+pearson_points <- resolution_dt[
+  ,
+  .(estimate = pearson_r(.SD)),
+  by = c(model_col, resolution_col)
+]
+
+data.table::setnames(
+  pearson_points,
+  c(model_col, resolution_col),
+  c("MODEL", "RETAINED_PERCENT")
+)
+
+# Bootstrap specimens within each resolution, retaining all their images.
+bootstrap_r <- data.table::rbindlist(
+  lapply(unique(resolution_dt[[resolution_col]]), function(resolution_value) {
+
+    level_data <- resolution_dt[
+      get(resolution_col) == resolution_value
+    ]
+
+    groups <- split(
+      seq_len(nrow(level_data)),
+      list(level_data[[dataset_col]], level_data[[specimen_col]]),
+      drop = TRUE
+    )
+
+    data.table::rbindlist(lapply(seq_len(N_BOOT_REP), function(rep_id) {
+
+      selected <- sample.int(
+        length(groups),
+        length(groups),
+        replace = TRUE
+      )
+
+      sampled <- level_data[
+        unlist(groups[selected], use.names = FALSE)
+      ]
+
+      result <- sampled[
+        ,
+        .(VALUE = pearson_r(.SD)),
+        by = model_col
+      ]
+
+      result[
+        ,
+        `:=`(
+          RETAINED_PERCENT = resolution_value,
+          REP = rep_id
+        )
+      ]
+
+      result
+    }))
+  })
+)
+
+data.table::setnames(bootstrap_r, model_col, "MODEL")
+
+# 95% percentile confidence intervals.
+pearson_ci <- bootstrap_r[
+  ,
+  .(
+    lower_95 = as.numeric(
+      quantile(VALUE, 0.025, na.rm = TRUE)
+    ),
+    upper_95 = as.numeric(
+      quantile(VALUE, 0.975, na.rm = TRUE)
+    ),
+    valid_repetitions = sum(is.finite(VALUE))
+  ),
+  by = .(MODEL, RETAINED_PERCENT)
+]
+
+pearson_summary <- merge(
+  pearson_points,
+  pearson_ci,
+  by = c("MODEL", "RETAINED_PERCENT")
+)
+
+print(pearson_summary)
+
+# Plot correlation and confidence intervals across resolutions.
+resolution_plot <- ggplot(
+  pearson_summary,
+  aes(
+    x = RETAINED_PERCENT,
+    y = estimate,
+    colour = MODEL,
+    fill = MODEL,
+    group = MODEL
+  )
+) +
+  geom_ribbon(
+    aes(ymin = lower_95, ymax = upper_95),
+    alpha = 0.15,
+    colour = NA
+  ) +
+  geom_line() +
+  geom_point(size = 2.5) +
+  scale_x_reverse() +
+  labs(
+    title = "Prediction performance across image resolutions",
+    x = "Raw pixel dimensions retained before 224 × 224 preprocessing (%)",
+    y = expression("Pearson correlation (" * r * ")"),
+    colour = "Model",
+    fill = "Model",
+    caption = paste(
+      "Pearson correlation calculated on cube-root biomass.",
+      "Shading: 95% specimen-cluster bootstrap confidence intervals;",
+      N_BOOT_REP, "repetitions."
+    )
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(resolution_plot)
+```
+
+```{r, message=FALSE}
+library(data.table)
+library(ggplot2)
+
+set.seed(42)
+N_BOOT_REP <- 500
+
+experiment_dir <- "C:/Users/au738360/PycharmProjects/BEEomass/02_experiments/2026-11-18_leave-order-out/spiders"
+metadata <- fread(file.path(experiment_dir, "metadata_leave_out_Araneae.csv"))
+predictions <- fread(file.path(
+  experiment_dir,
+  "spider_comparison_20261120_115833_643083",
+  "spider_predictions.csv"
+))
+
+# Keep valid data and confirm spiders are held out.
+metadata <- metadata[IS_VALID == TRUE]
+stopifnot(all(metadata[order == "Araneae", SPLIT] == "test"))
+
+train <- metadata[SPLIT == "train"]
+test <- copy(metadata[SPLIT == "test" & order == "Araneae"])
+
+# Match the CNN predictions to the held-out test images by filename.
+test[, FILE_KEY := gsub("\\\\", "/", IMAGE_FILENAME)]
+predictions[, FILE_KEY := gsub("\\\\", "/", IMAGE_FILENAME)]
+predictions <- predictions[SPLIT == "test" & order == "Araneae" & IS_VALID == TRUE]
+
+stopifnot(
+  !anyDuplicated(test$FILE_KEY),
+  !anyDuplicated(predictions$FILE_KEY),
+  setequal(test$FILE_KEY, predictions$FILE_KEY)
+)
+
+idx <- match(test$FILE_KEY, predictions$FILE_KEY)
+test[, BF_mass_mg := predictions$BF_CNN_mass_mg[idx]]
+test[, log_mass_mg := predictions$log_biomass_CNN_mass_mg[idx]]
+
+# Fit the area model on training insects only; predict the held-out spiders.
+area_model <- lm(
+  I(DRYMASS_MG^(1 / 3)) ~ I(sqrt(AREA_MM2)),
+  data = train
+)
+test[, area_mass_mg := predict(area_model, newdata = test)^3]
+
+# Arrange the three sets of predictions in long format.
+plot_data <- rbindlist(list(
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = area_mass_mg,
+           MODEL = "Area-based Linear Regression Model")],
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = BF_mass_mg,
+           MODEL = "BF-based CNN Model")],
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = log_mass_mg,
+           MODEL = "Direct log-biomass CNN Model")]
+))
+
+model_order <- c(
+  "Area-based Linear Regression Model",
+  "BF-based CNN Model",
+  "Direct log-biomass CNN Model"
+)
+plot_data[, MODEL := factor(MODEL, levels = model_order)]
+
+stopifnot(
+  nrow(test) > 0,
+  all(is.finite(plot_data$observed_mg)),
+  all(is.finite(plot_data$predicted_mg)),
+  all(plot_data$observed_mg > 0),
+  all(plot_data$predicted_mg > 0)
+)
+
+# Metrics: predictive R² in mg; Pearson r on cube-root biomass.
+calculate_metrics <- function(d) {
+  observed <- d$observed_mg
+  predicted <- d$predicted_mg
+  denominator <- sum((observed - mean(observed))^2)
+
+  c(
+    R2_mass = if (denominator > 0) {
+      1 - sum((predicted - observed)^2) / denominator
+    } else NA_real_,
+    Pearson_r_cuberoot = if (
+      uniqueN(observed) > 1 && uniqueN(predicted) > 1
+    ) {
+      cor(observed^(1 / 3), predicted^(1 / 3), method = "pearson")
+    } else NA_real_
+  )
+}
+
+point_results <- plot_data[
+  ,
+  as.list(calculate_metrics(.SD)),
+  by = MODEL
+]
+point_long <- melt(
+  point_results,
+  id.vars = "MODEL",
+  variable.name = "METRIC",
+  value.name = "estimate"
+)
+
+# Resample specimens, keeping all images and all model predictions together.
+specimen_groups <- split(
+  seq_len(nrow(plot_data)),
+  interaction(plot_data$DATASET, plot_data$INSECT_ID, drop = TRUE)
+)
+
+bootstrap_results <- rbindlist(lapply(seq_len(N_BOOT_REP), function(rep_id) {
+  selected <- sample.int(
+    length(specimen_groups),
+    length(specimen_groups),
+    replace = TRUE
+  )
+  sampled <- plot_data[
+    unlist(specimen_groups[selected], use.names = FALSE)
+  ]
+
+  result <- sampled[
+    ,
+    as.list(calculate_metrics(.SD)),
+    by = MODEL
+  ]
+  result[, REP := rep_id]
+  result
+}))
+
+bootstrap_long <- melt(
+  bootstrap_results,
+  id.vars = c("MODEL", "REP"),
+  variable.name = "METRIC",
+  value.name = "VALUE"
+)
+
+ci <- bootstrap_long[
+  ,
+  .(
+    lower_95 = as.numeric(quantile(VALUE[is.finite(VALUE)], 0.025)),
+    upper_95 = as.numeric(quantile(VALUE[is.finite(VALUE)], 0.975))
+  ),
+  by = .(MODEL, METRIC)
+]
+
+summary_results <- merge(
+  point_long, ci,
+  by = c("MODEL", "METRIC")
+)
+print(summary_results)
+
+# Put both metrics and their CIs into each panel's annotation.
+labels <- dcast(
+  summary_results,
+  MODEL ~ METRIC,
+  value.var = c("estimate", "lower_95", "upper_95")
+)
+labels[, label := sprintf(
+  "R² (mg) = %.3f [%.3f, %.3f]\nPearson r (cube-root) = %.3f [%.3f, %.3f]",
+  estimate_R2_mass, lower_95_R2_mass, upper_95_R2_mass,
+  estimate_Pearson_r_cuberoot,
+  lower_95_Pearson_r_cuberoot,
+  upper_95_Pearson_r_cuberoot
+)]
+
+spider_plot <- ggplot(
+  plot_data,
+  aes(observed_mg, predicted_mg, colour = DATASET, shape = DATASET)
+) +
+  geom_abline(
+    intercept = 0, slope = 1,
+    linetype = "dashed", colour = "grey40"
+  ) +
+  geom_point(alpha = 0.6) +
+  geom_text(
+    data = labels,
+    aes(x = -Inf, y = Inf, label = label),
+    inherit.aes = FALSE,
+    hjust = -0.05, vjust = 1.15, size = 3
+  ) +
+  facet_wrap(~ MODEL, nrow = 1) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_colour_manual(values = c(
+    "biodiscover-S" = "#D6604D",
+    "EntoScan" = "#4393C3"
+  )) +
+  labs(
+    title = "Biomass prediction for held-out spiders",
+    x = "Measured dry biomass (mg)",
+    y = "Predicted dry biomass (mg)",
+    colour = "Dataset",
+    shape = "Dataset",
+    caption = paste(
+      "R² calculated on biomass (mg); Pearson r on cube-root biomass.",
+      "95% specimen-cluster bootstrap CIs,", N_BOOT_REP, "repetitions."
+    )
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(spider_plot)
+
+ggsave(
+  file.path(experiment_dir, "held_out_spiders_three_models_R2_Pearson.png"),
+  spider_plot, width = 12, height = 6, dpi = 300
+)
+```
+
+```{r, message=FALSE}
+library(data.table)
+library(ggplot2)
+
+set.seed(42)
+N_BOOT_REP <- 500
+
+experiment_dir <- "C:/Users/au738360/PycharmProjects/BEEomass/02_experiments/2026-11-18_leave-order-out/Diptera"
+metadata <- fread(file.path(experiment_dir, "metadata_leave_out_Diptera.csv"))
+predictions <- fread(file.path(
+  experiment_dir,
+  "diptera_comparison_20261123_151010_845984",
+  "diptera_predictions.csv"
+))
+
+# Keep valid data and confirm Diptera are held out.
+metadata <- metadata[IS_VALID == TRUE]
+stopifnot(all(metadata[order == "Diptera", SPLIT] == "test"))
+
+train <- metadata[SPLIT == "train"]
+test <- copy(metadata[SPLIT == "test" & order == "Diptera"])
+
+# Match the CNN predictions to the held-out test images by filename.
+test[, FILE_KEY := gsub("\\\\", "/", IMAGE_FILENAME)]
+predictions[, FILE_KEY := gsub("\\\\", "/", IMAGE_FILENAME)]
+predictions <- predictions[SPLIT == "test" & order == "Diptera" & IS_VALID == TRUE]
+
+stopifnot(
+  !anyDuplicated(test$FILE_KEY),
+  !anyDuplicated(predictions$FILE_KEY),
+  setequal(test$FILE_KEY, predictions$FILE_KEY)
+)
+
+idx <- match(test$FILE_KEY, predictions$FILE_KEY)
+test[, BF_mass_mg := predictions$BF_CNN_mass_mg[idx]]
+test[, log_mass_mg := predictions$log_biomass_CNN_mass_mg[idx]]
+
+# Fit the area model on training insects only; predict held-out Diptera.
+area_model <- lm(
+  I(DRYMASS_MG^(1 / 3)) ~ I(sqrt(AREA_MM2)),
+  data = train
+)
+test[, area_mass_mg := predict(area_model, newdata = test)^3]
+
+# Arrange the three sets of predictions in long format.
+plot_data <- rbindlist(list(
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = area_mass_mg,
+           MODEL = "Area-based Linear Regression Model")],
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = BF_mass_mg,
+           MODEL = "BF-based CNN Model")],
+  test[, .(IMAGE_FILENAME, INSECT_ID, DATASET,
+           observed_mg = DRYMASS_MG, predicted_mg = log_mass_mg,
+           MODEL = "Direct log-biomass CNN Model")]
+))
+
+model_order <- c(
+  "Area-based Linear Regression Model",
+  "BF-based CNN Model",
+  "Direct log-biomass CNN Model"
+)
+plot_data[, MODEL := factor(MODEL, levels = model_order)]
+
+stopifnot(
+  nrow(test) > 0,
+  all(is.finite(plot_data$observed_mg)),
+  all(is.finite(plot_data$predicted_mg)),
+  all(plot_data$observed_mg > 0),
+  all(plot_data$predicted_mg > 0)
+)
+
+# Metrics: predictive R² in mg; Pearson r on cube-root biomass.
+calculate_metrics <- function(d) {
+  observed <- d$observed_mg
+  predicted <- d$predicted_mg
+  denominator <- sum((observed - mean(observed))^2)
+
+  c(
+    R2_mass = if (denominator > 0) {
+      1 - sum((predicted - observed)^2) / denominator
+    } else NA_real_,
+    Pearson_r_cuberoot = if (
+      uniqueN(observed) > 1 && uniqueN(predicted) > 1
+    ) {
+      cor(observed^(1 / 3), predicted^(1 / 3), method = "pearson")
+    } else NA_real_
+  )
+}
+
+point_results <- plot_data[
+  ,
+  as.list(calculate_metrics(.SD)),
+  by = MODEL
+]
+point_long <- melt(
+  point_results,
+  id.vars = "MODEL",
+  variable.name = "METRIC",
+  value.name = "estimate"
+)
+
+# Resample specimens, keeping all images and all model predictions together.
+specimen_groups <- split(
+  seq_len(nrow(plot_data)),
+  interaction(plot_data$DATASET, plot_data$INSECT_ID, drop = TRUE)
+)
+
+bootstrap_results <- rbindlist(lapply(seq_len(N_BOOT_REP), function(rep_id) {
+  selected <- sample.int(
+    length(specimen_groups),
+    length(specimen_groups),
+    replace = TRUE
+  )
+  sampled <- plot_data[
+    unlist(specimen_groups[selected], use.names = FALSE)
+  ]
+
+  result <- sampled[
+    ,
+    as.list(calculate_metrics(.SD)),
+    by = MODEL
+  ]
+  result[, REP := rep_id]
+  result
+}))
+
+bootstrap_long <- melt(
+  bootstrap_results,
+  id.vars = c("MODEL", "REP"),
+  variable.name = "METRIC",
+  value.name = "VALUE"
+)
+
+ci <- bootstrap_long[
+  ,
+  .(
+    lower_95 = as.numeric(quantile(VALUE[is.finite(VALUE)], 0.025)),
+    upper_95 = as.numeric(quantile(VALUE[is.finite(VALUE)], 0.975))
+  ),
+  by = .(MODEL, METRIC)
+]
+
+summary_results <- merge(
+  point_long, ci,
+  by = c("MODEL", "METRIC")
+)
+print(summary_results)
+
+# Put both metrics and their CIs into each panel's annotation.
+labels <- dcast(
+  summary_results,
+  MODEL ~ METRIC,
+  value.var = c("estimate", "lower_95", "upper_95")
+)
+labels[, label := sprintf(
+  "R² (mg) = %.3f [%.3f, %.3f]\nPearson r (cube-root) = %.3f [%.3f, %.3f]",
+  estimate_R2_mass, lower_95_R2_mass, upper_95_R2_mass,
+  estimate_Pearson_r_cuberoot,
+  lower_95_Pearson_r_cuberoot,
+  upper_95_Pearson_r_cuberoot
+)]
+
+diptera_plot <- ggplot(
+  plot_data,
+  aes(observed_mg, predicted_mg, colour = DATASET, shape = DATASET)
+) +
+  geom_abline(
+    intercept = 0, slope = 1,
+    linetype = "dashed", colour = "grey40"
+  ) +
+  geom_point(alpha = 0.6) +
+  geom_text(
+    data = labels,
+    aes(x = -Inf, y = Inf, label = label),
+    inherit.aes = FALSE,
+    hjust = -0.05, vjust = 1.15, size = 3
+  ) +
+  facet_wrap(~ MODEL, nrow = 1) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_colour_manual(values = c(
+    "biodiscover-S" = "#D6604D",
+    "EntoScan" = "#4393C3"
+  )) +
+  labs(
+    title = "Biomass prediction for held-out Diptera",
+    x = "Measured dry biomass (mg)",
+    y = "Predicted dry biomass (mg)",
+    colour = "Dataset",
+    shape = "Dataset",
+    caption = paste(
+      "R² calculated on biomass (mg); Pearson r on cube-root biomass.",
+      "95% specimen-cluster bootstrap CIs,", N_BOOT_REP, "repetitions."
+    )
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(diptera_plot)
+
+ggsave(
+  file.path(experiment_dir, "held_out_Diptera_three_models_R2_Pearson.png"),
+  diptera_plot, width = 12, height = 6, dpi = 300
+)
+```
+
